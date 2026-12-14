@@ -1,9 +1,10 @@
 // Host tests for examples/SatNode: the frame format, the parser and the relay
-// logic. The last part runs many Nodes in a simulated network (airtime,
-// half duplex, collisions, lost packets, the module's RSSI byte, other
-// people's traffic on the channel, power cycles) and checks that every
-// message stops, that no station transmits a message more often than
-// allowed, and that messages arrive.
+// logic, all on a laptop, no radios needed. The last part is the fun one: it
+// builds a small fake sky full of Nodes and makes life hard for them
+// (airtime, half duplex, collisions, lost packets, the module's RSSI byte,
+// strangers' traffic on the channel, power cycles). Then it checks the three
+// things that matter: every message eventually dies, no station transmits a
+// message more often than it's allowed to, and messages actually arrive.
 //
 // Build and run: extras/test/run.sh
 
@@ -72,8 +73,7 @@ static bool sameFrame(const Frame& a, const Frame& b) {
          a.seq == b.seq && a.len == b.len && std::memcmp(a.payload, b.payload, a.len) == 0;
 }
 
-// ---------------------------------------------------------------------------
-// Frame
+// The frame format. Boring, essential, and the first thing to break.
 
 static void testCrc() {
   const char* v = "123456789";
@@ -94,7 +94,7 @@ static void testEncodeDecode() {
   CHECK(decode(buf, n, g));
   CHECK(sameFrame(f, g));
 
-  // Every single-bit error is caught.
+  // Flip any single bit and the CRC has to notice.
   bool allCaught = true;
   for (size_t i = 0; i < n; i++) {
     for (int bit = 0; bit < 8; bit++) {
@@ -107,13 +107,13 @@ static void testEncodeDecode() {
   CHECK(!decode(buf, n - 1, g));
   CHECK(!decode(buf, n + 1, g));
 
-  // Full payload fits, one more byte does not.
+  // A full payload fits. One byte more, and it doesn't.
   f.len = kMaxPayload;
   CHECK(encode(f, buf, sizeof buf) == kMaxFrameLen);
   CHECK(encode(f, buf, sizeof buf - 1) == 0);
   f.len = kMaxPayload + 1;
   CHECK(encode(f, buf, sizeof buf) == 0);
-  CHECK(kMaxFrameLen <= 240);  // one radio packet
+  CHECK(kMaxFrameLen <= 240);  // has to fit in one radio packet
 }
 
 static void testCallsigns() {
@@ -131,7 +131,7 @@ static void testCallsigns() {
   CHECK(isBroadcast(c) && !isStation(c));
   setCall(c, "AB");
   CHECK(!isStation(c));
-  std::memcpy(c, "4X1 AB", 6);  // space in the middle
+  std::memcpy(c, "4X1 AB", 6);  // a space in the middle, which is not allowed
   CHECK(!isStation(c));
   std::memcpy(c, "4X1\0AB", 6);
   CHECK(!isStation(c));
@@ -141,8 +141,7 @@ static void testCallsigns() {
   CHECK(std::strcmp(s, "4Z5") == 0);
 }
 
-// ---------------------------------------------------------------------------
-// Parser
+// The parser, fed every kind of garbage we could think of.
 
 static std::vector<uint8_t> bytesOf(const Frame& f) {
   uint8_t buf[kMaxFrameLen];
@@ -167,7 +166,7 @@ static void testParser() {
   Frame b = makeMessage("4X2DEF", "4X2DEF", "4X1ABC", 2, 9, 77, "second");
   std::vector<uint8_t> fa = bytesOf(a), fb = bytesOf(b);
 
-  {  // Without RSSI byte, garbage before and between.
+  {  // No RSSI byte, with garbage before and between frames.
     Parser p;
     std::vector<uint8_t> s = {0x00, 0xA5, 0x13, 0xA5};
     s.insert(s.end(), fa.begin(), fa.end());
@@ -177,7 +176,7 @@ static void testParser() {
     CHECK(got.size() == 2);
     CHECK(got.size() == 2 && sameFrame(got[0].f, a) && sameFrame(got[1].f, b));
   }
-  {  // With RSSI byte after each packet, including RSSI bytes that look like sync.
+  {  // RSSI byte after each packet, including sneaky RSSI bytes that look like sync.
     Parser p;
     p.setExpectRssi(true);
     std::vector<uint8_t> s = fa;
@@ -188,7 +187,7 @@ static void testParser() {
     CHECK(got.size() == 2);
     CHECK(got.size() == 2 && got[0].rssi == 0xA5 && got[1].rssi == 0x5A);
   }
-  {  // RSSI byte never comes: the frame is handed over after the gap.
+  {  // The RSSI byte never shows up: the frame still comes out after the gap.
     Parser p;
     p.setExpectRssi(true);
     auto got = feedAll(p, fa, 1000);
@@ -198,7 +197,7 @@ static void testParser() {
     CHECK(sameFrame(p.frame(), a) && p.rssiByte() == 0);
     CHECK(!p.busy());
   }
-  {  // A frame cut off in the middle is dropped after the gap, the next one is fine.
+  {  // A frame cut off mid-way gets dropped after the gap; the next one is fine.
     Parser p;
     std::vector<uint8_t> half(fa.begin(), fa.begin() + 20);
     CHECK(feedAll(p, half, 0).empty());
@@ -208,7 +207,7 @@ static void testParser() {
     auto got = feedAll(p, fb, 500);
     CHECK(got.size() == 1 && sameFrame(got[0].f, b));
   }
-  {  // Corrupted frame, then a good one: the good one survives.
+  {  // A corrupted frame, then a good one. The good one has to survive.
     Parser p;
     std::vector<uint8_t> bad = fa;
     bad[30] ^= 0x40;
@@ -218,24 +217,24 @@ static void testParser() {
     CHECK(got.size() == 1 && sameFrame(got[0].f, b));
     CHECK(p.dropped() == 1);
   }
-  {  // False sync in foreign data right before a frame, no gap between them.
+  {  // A false sync in someone else's data, right up against a real frame.
     Parser p;
-    // The false header claims a long frame, so the real one is found only
-    // after the gap, but it is found.
+    // The fake header claims a long frame, so we only find the real one
+    // after the gap. But we do find it.
     std::vector<uint8_t> s = {'4', 'X', 0xA5, 0x5A, 0x12, 'x', 'y'};
     s.insert(s.end(), fa.begin(), fa.end());
     auto got = feedAll(p, s, 0);
     CHECK(got.empty());
     CHECK(p.expire(Parser::kGapMs) && sameFrame(p.frame(), a));
     CHECK(!p.busy());
-    // Same with the RSSI byte after the frame.
+    // Same again, now with the RSSI byte after the frame.
     Parser q;
     q.setExpectRssi(true);
     s.push_back(0xC8);
     CHECK(feedAll(q, s, 0).empty());
     CHECK(q.expire(Parser::kGapMs) && sameFrame(q.frame(), a) && q.rssiByte() == 0xC8);
   }
-  {  // False sync whose length byte says 255.
+  {  // A false sync whose length byte says 255. Nice try.
     Parser p;
     std::vector<uint8_t> s(30, 0x00);
     s[0] = 0xA5; s[1] = 0x5A; s[2] = 0x12; s[26] = 255;
@@ -243,7 +242,7 @@ static void testParser() {
     auto got = feedAll(p, s);
     CHECK(got.size() == 1 && sameFrame(got[0].f, b));
   }
-  {  // Random noise never crashes the parser and never yields a frame.
+  {  // Pure noise: the parser must not crash, and must not hallucinate a frame.
     std::mt19937 rng(1);
     Parser p;
     p.setExpectRssi(true);
@@ -254,8 +253,7 @@ static void testParser() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Node, one at a time
+// One Node on its own, poked one frame at a time.
 
 static Node makeNode(const char* call, uint16_t boot = 1, uint32_t seed = 1) {
   Node n;
@@ -283,7 +281,7 @@ static void testNodeRules() {
   setCall(all, "ALL");
   setCall(sat1, "4X1SAT");
 
-  {  // Relays a new broadcast with hops - 1, 1 + repeats times, then stops.
+  {  // A new broadcast gets relayed with hops - 1, 1 + repeats times, then it stops.
     Node n = makeNode("4X1SAT");
     Frame m = makeMessage("4X0GND", "4X0GND", "ALL", 3, 1, 5, "hi");
     CHECK(n.onReceive(m, -50, 0) == Rx::ForUs);
@@ -295,14 +293,14 @@ static void testNodeRules() {
       CHECK(f.hops == 2 && str(f.sender) == "4X1SAT" && str(f.origin) == "4X0GND" && f.seq == 5);
     }
     CHECK(n.stored() == 0);
-    // The first copy waits for the random backoff, not longer.
+    // The first copy waits out the random backoff, and not a moment longer.
     Node n2 = makeNode("4X1SAT");
     n2.onReceive(m, -50, 1000);
     Frame f;
     CHECK(!n2.poll(1000 + n2.config().backoffMinMs - 1, f));
     CHECK(n2.poll(1000 + n2.config().backoffMaxMs, f));
   }
-  {  // Second copy is a duplicate, own messages are ignored.
+  {  // The second copy is a duplicate, and our own messages are ignored.
     Node n = makeNode("4X1SAT");
     Frame m = makeMessage("4X0GND", "4X0GND", "ALL", 3, 1, 5, "hi");
     CHECK(n.onReceive(m, -50, 0) == Rx::ForUs);
@@ -315,12 +313,12 @@ static void testNodeRules() {
     CHECK(n.onReceive(own, -50, 20) == Rx::Own);
     CHECK(!n.queued());
   }
-  {  // hops 0: delivered, not relayed.
+  {  // hops 0: delivered, but the buck stops here.
     Node n = makeNode("4X1SAT");
     CHECK(n.onReceive(makeMessage("4X0GND", "4X2SAT", "ALL", 0, 1, 1, "x"), -50, 0) == Rx::ForUs);
     CHECK(!n.queued() && n.stored() == 0);
   }
-  {  // Bad frames.
+  {  // Bad frames, which should go nowhere.
     Node n = makeNode("4X1SAT");
     CHECK(n.onReceive(makeMessage("4X0GND", "4X0GND", "ALL", kMaxHops + 1, 1, 1, "x"), 0, 0) ==
           Rx::Invalid);
@@ -333,7 +331,7 @@ static void testNodeRules() {
     n.config().israeliOnly = false;
     CHECK(n.onReceive(makeMessage("W1AW", "W1AW", "ALL", 3, 1, 1, "x"), 0, 0) == Rx::ForUs);
   }
-  {  // A message to us: ACK queued, the message itself not relayed.
+  {  // A message to us: we queue an ACK and keep the message to ourselves.
     Node n = makeNode("4X1SAT");
     CHECK(n.onReceive(makeMessage("4X0GND", "4X2SAT", "4X1SAT", 2, 3, 9, "x"), 0, 0) == Rx::ForUs);
     CHECK(!n.queued());
@@ -347,12 +345,12 @@ static void testNodeRules() {
       CHECK(a.hops == n.config().hops);
     }
   }
-  {  // A message to someone else is relayed.
+  {  // A message for someone else gets passed along.
     Node n = makeNode("4X1SAT");
     CHECK(n.onReceive(makeMessage("4X0GND", "4X0GND", "4X3SAT", 2, 1, 1, "x"), 0, 0) == Rx::ForOthers);
     CHECK(n.queued());
   }
-  {  // ACK for our message stops our repeats; an ACK passing by stops a relay's repeats.
+  {  // An ACK for our message stops our repeats; one passing by stops a relay's repeats.
     Node g = makeNode("4X0GND");
     uint16_t seq = 0;
     CHECK(g.send(sat1, (const uint8_t*)"hi", 2, 0, &seq));
@@ -371,13 +369,13 @@ static void testNodeRules() {
     Node r = makeNode("4X2SAT");
     Frame m = makeMessage("4X0GND", "4X0GND", "4X1SAT", 3, 1, 0, "hi");
     r.onReceive(m, 0, 0);
-    CHECK(drain(r, 0, 1000) == 1);  // relayed once, repeats pending
+    CHECK(drain(r, 0, 1000) == 1);  // relayed once, repeats still pending
     CHECK(r.stored() == 1);
     Frame ack2 = ack;
     ack2.seq = 1;
     ack2.payload[2] = 0;
     CHECK(r.onReceive(ack2, 0, 2000) == Rx::AckForOthers);
-    CHECK(r.stored() == 1);  // only the relayed ACK is left
+    CHECK(r.stored() == 1);  // only the relayed ACK is still around
     std::vector<Frame> sent;
     drain(r, 2000, 200000, &sent);
     bool onlyAcks = true;
@@ -385,7 +383,7 @@ static void testNodeRules() {
       if (s.type != FrameType::Ack) onlyAcks = false;
     CHECK(onlyAcks && sent.size() == 1u + r.config().repeats);
   }
-  {  // Wrong send() arguments.
+  {  // send() with arguments that make no sense.
     Node n = makeNode("4X0GND");
     uint8_t big[kMaxPayload + 1] = {};
     CHECK(!n.send(all, big, kMaxPayload + 1, 0));
@@ -393,7 +391,7 @@ static void testNodeRules() {
     setCall(bad, "AB");
     CHECK(!n.send(bad, big, 1, 0));
   }
-  {  // Minimum gap between our transmissions.
+  {  // The minimum gap between our own transmissions.
     Node n = makeNode("4X0GND");
     n.send(all, (const uint8_t*)"a", 1, 0);
     n.send(all, (const uint8_t*)"b", 1, 0);
@@ -402,7 +400,7 @@ static void testNodeRules() {
     CHECK(!n.poll(n.config().minGapMs - 1, f));
     CHECK(n.poll(n.config().minGapMs, f));
   }
-  {  // Beacons: on time, counted, payload decodes, not stored, not relayed.
+  {  // Beacons: on time, counted, payload decodes, never stored, never relayed.
     Node n = makeNode("4X1SAT");
     n.config().beacon = true;
     std::vector<Frame> sent;
@@ -417,7 +415,7 @@ static void testNodeRules() {
     CHECK(other.onReceive(sent.back(), -60, 0) == Rx::Beacon);
     CHECK(!other.queued());
   }
-  {  // Store full: the copy transmitted most often makes room, nothing breaks.
+  {  // Store full: the copy that's been sent most often makes room, nothing breaks.
     Node n = makeNode("4X1SAT");
     for (uint16_t i = 0; i < 10; i++)
       n.onReceive(makeMessage("4X0GND", "4X0GND", "ALL", 3, 1, i, "x"), 0, 0);
@@ -425,12 +423,12 @@ static void testNodeRules() {
     CHECK(drain(n, 0, 300000) <= (int)(Node::kStoreSize * (1 + n.config().repeats)));
     CHECK(n.stored() == 0);
   }
-  {  // A power-cycled station starts seq at 0 again; the new boot count keeps it new.
+  {  // A power-cycled station starts seq at 0 again; the new boot count keeps it fresh.
     Node n = makeNode("4X1SAT");
     CHECK(n.onReceive(makeMessage("4X0GND", "4X0GND", "ALL", 3, 1, 0, "old"), 0, 0) == Rx::ForUs);
     CHECK(n.onReceive(makeMessage("4X0GND", "4X0GND", "ALL", 3, 2, 0, "new"), 0, 0) == Rx::ForUs);
   }
-  {  // A better copy upgrades the hops of the stored one.
+  {  // A better copy bumps up the hops of the one we've stored.
     Node n = makeNode("4X1SAT");
     n.onReceive(makeMessage("4X0GND", "4X3SAT", "ALL", 1, 1, 0, "x"), 0, 0);
     CHECK(drain(n, 0, 1000) == 1);
@@ -439,7 +437,7 @@ static void testNodeRules() {
     drain(n, 1000, 200000, &sent);
     CHECK(!sent.empty() && sent[0].hops == 2);
   }
-  {  // millis() wrapping around.
+  {  // millis() wrapping around, which it will, eventually.
     Node n;
     char c[kCallLen];
     setCall(c, "4X1SAT");
@@ -455,15 +453,14 @@ static void testNodeRules() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Simulated network
+// A whole simulated network. This is where the real bugs hide.
 
 struct SimConfig {
   bool collisions = true;
-  double loss = 0.0;           // chance a packet is lost at one receiver
-  double foreign = 0.0;        // chance per second of someone else's packet at a station
-  bool forgetSeen = false;     // wipe every seen list every 500 ms
-  int stallMaxMs = 15;         // loop() sometimes busy for up to this long
+  double loss = 0.0;           // chance one receiver just misses a packet
+  double foreign = 0.0;        // chance per second that a stranger's packet lands at a station
+  bool forgetSeen = false;     // wipe every seen list every 500 ms (amnesia mode)
+  int stallMaxMs = 15;         // loop() sometimes wanders off for up to this long
 };
 
 struct Air {
@@ -488,14 +485,14 @@ struct Station {
   std::string call;
   Node node;
   Parser parser;
-  std::vector<std::pair<uint32_t, uint8_t>> uart;  // byte, time it is readable
+  std::vector<std::pair<uint32_t, uint8_t>> uart;  // byte, and when it becomes readable
   size_t uartPos = 0;
   uint32_t lastRxByte = 0;
   uint32_t txEnd = 0;
   uint32_t stallUntil = 0;
   std::map<MsgKey, int> txCount;        // transmissions per message
   std::map<MsgKey, int> delivered;      // Rx::ForUs per message
-  std::set<uint16_t> acked;             // our seqs confirmed by AckForUs
+  std::set<uint16_t> acked;             // our seqs that came back with an AckForUs
   uint32_t lastTx = 0;
 };
 
@@ -523,7 +520,7 @@ class Sim {
     s.uartPos = 0;
   }
 
-  // Power cycle: RAM gone, boot count + 1.
+  // Power cycle: RAM wiped, boot count + 1, life goes on.
   void powerCycle(int i) {
     Station& s = st_[i];
     bool ground = !s.node.config().relay;
@@ -554,7 +551,7 @@ class Sim {
 
  private:
   void step() {
-    // Packets that finish now come out of the receivers' modules.
+    // Packets whose airtime just ended pop out of the receivers' modules.
     for (const Air& a : air_) {
       if (a.end != now_) continue;
       for (int r = 0; r < size(); r++) {
@@ -571,13 +568,13 @@ class Sim {
       Station& s = st_[i];
       if (cfg_.foreign > 0 && u(rng_) < cfg_.foreign / 1000.0) {
         std::string junk = "4X1ZZZ hello from a PingPong " + std::to_string(rng_() % 1000) + "\n";
-        if (rng_() % 4 == 0) junk[5] = (char)0xA5, junk[6] = 0x5A;  // false sync
+        if (rng_() % 4 == 0) junk[5] = (char)0xA5, junk[6] = 0x5A;  // false sync, keeps the parser honest
         deliver(i, std::vector<uint8_t>(junk.begin(), junk.end()), now_);
       }
-      if (now_ < s.stallUntil) continue;  // loop() busy elsewhere
+      if (now_ < s.stallUntil) continue;  // loop() is off doing something else
       if (cfg_.stallMaxMs > 0 && rng_() % 200 == 0) s.stallUntil = now_ + rng_() % cfg_.stallMaxMs;
 
-      // Same order as SatNode.ino loop().
+      // Same order as loop() in SatNode.ino, on purpose.
       while (s.uartPos < s.uart.size() && s.uart[s.uartPos].first <= now_) {
         s.lastRxByte = now_;
         if (s.parser.feed(s.uart[s.uartPos].second, now_)) handle(i);
@@ -588,7 +585,7 @@ class Sim {
         s.uartPos = 0;
       }
       if (s.parser.expire(now_)) handle(i);
-      if (now_ < s.txEnd) continue;  // module still transmitting
+      if (now_ < s.txEnd) continue;  // the module is still on air
       bool quiet = !s.parser.busy() && now_ - s.lastRxByte >= 30 && s.uartPos == s.uart.size();
       Frame f;
       if (quiet && s.node.poll(now_, f)) transmit(i, f);
@@ -601,7 +598,7 @@ class Sim {
     if (!cfg_.collisions) return true;
     for (const Air& o : air_) {
       if (&o == &a || o.end < a.start || o.start > a.end) continue;
-      if (o.from == r || adj_[o.from][r]) {  // r was transmitting, or heard two at once
+      if (o.from == r || adj_[o.from][r]) {  // r was talking itself, or heard two at once
         collisions_++;
         return false;
       }
@@ -609,7 +606,7 @@ class Sim {
     return true;
   }
 
-  // Module output at 9600 baud: about one byte per ms, then the RSSI byte.
+  // The module's output at 9600 baud: about a byte per ms, then the RSSI byte.
   void deliver(int r, const std::vector<uint8_t>& bytes, uint32_t t) {
     Station& s = st_[r];
     uint32_t start = t;
@@ -622,7 +619,7 @@ class Sim {
     Station& s = st_[i];
     uint8_t buf[kMaxFrameLen];
     size_t n = encode(f, buf, sizeof buf);
-    // UART into the module, then about 3.3 ms per byte at 2.4 kbps plus preamble.
+    // Over the UART into the module, then ~3.3 ms a byte at 2.4 kbps, plus preamble.
     uint32_t airMs = (uint32_t)(n + n * 8 * 1000 / 2400 + 40);
     air_.push_back({i, now_ + (uint32_t)n, now_ + airMs, std::vector<uint8_t>(buf, buf + n)});
     s.txEnd = now_ + airMs;
@@ -663,8 +660,8 @@ class Sim {
   uint64_t transmissions_ = 0;
 };
 
-// Hops from a station, passing only through satellites (station 0, the
-// ground, does not relay).
+// How many hops away each station is, going through satellites only.
+// Station 0 is the ground, and the ground doesn't relay.
 static std::vector<int> distancesFrom(Sim& sim, int from) {
   std::vector<int> d(sim.size(), -1);
   std::vector<int> q = {from};
@@ -679,12 +676,12 @@ static std::vector<int> distancesFrom(Sim& sim, int from) {
 }
 
 static std::string satName(int i) {
-  // 4X1SA, 4X1SB, ... 4X1SZ, 4X2SA ...
+  // 4X1SA, 4X1SB, ... 4X1SZ, 4X2SA, and so on
   return "4X" + std::to_string(1 + i / 26) + "S" + std::string(1, (char)('A' + i % 26));
 }
 
-// Every station transmits each message at most 1 + repeats times, and once
-// everything has settled no station still holds anything to send.
+// No station sends any message more than 1 + repeats times, and once things
+// calm down nobody is still sitting on something to send.
 static void checkBounded(Sim& sim, const char* name) {
   int maxCopies = 1 + sim.at(1 % sim.size()).node.config().repeats;
   for (int i = 0; i < sim.size(); i++) {
@@ -700,7 +697,7 @@ static void checkBounded(Sim& sim, const char* name) {
   }
 }
 
-// Ground station 0, satellites 1..4 in a line: 0 - 1 - 2 - 3 - 4.
+// Ground station 0 and satellites 1..4, strung out in a line: 0 - 1 - 2 - 3 - 4.
 static void testLine() {
   SimConfig cfg;
   cfg.collisions = false;
@@ -716,7 +713,7 @@ static void testLine() {
               sim.at(i).call.c_str());
   checkBounded(sim, "line broadcast");
 
-  // To the far end, 4 hops away with hops = 3: ACK comes back, ground stops repeating.
+  // To the far end, 4 hops away with hops = 3: the ACK makes it back and the ground goes quiet.
   MsgKey d = sim.send(0, satName(4), "to the end");
   sim.run(180000);
   CHECK(sim.at(4).delivered.count(d) == 1);
@@ -726,7 +723,7 @@ static void testLine() {
   for (int i = 1; i < 4; i++) CHECK(sim.at(i).delivered.count(d) == 0);
   checkBounded(sim, "line addressed");
 
-  // 5 hops away is out of reach with hops = 3: the message dies at station 4.
+  // 5 hops is too far with hops = 3: the message runs out of road at station 4.
   Sim far(6, 12, cfg);
   far.setup(0, "4X0GND", true);
   for (int i = 1; i < 6; i++) far.setup(i, satName(i), false);
@@ -738,7 +735,7 @@ static void testLine() {
   checkBounded(far, "line too far");
 }
 
-// Satellites in a ring, so every message comes back around: it must still stop.
+// Satellites in a ring, so every message comes back around. It still has to stop.
 static void testRingAndMesh() {
   for (int collisions = 0; collisions < 2; collisions++) {
     SimConfig cfg;
@@ -778,8 +775,9 @@ static void testRingAndMesh() {
   }
 }
 
-// Every station forgets what it has seen twice a second: only the hop limit
-// is left to stop the messages, and it has to.
+// Every station forgets everything it has seen, twice a second. With the
+// seen list useless, the hop limit is the only thing left to stop the
+// messages, and it had better do it.
 static void testForgetful() {
   SimConfig cfg;
   cfg.collisions = false;
@@ -796,8 +794,8 @@ static void testForgetful() {
   for (int i = 0; i < 6; i++) CHECK(sim.at(i).node.stored() == 0);
 }
 
-// A satellite is power-cycled in the middle; its new messages (seq from 0
-// again) still get through.
+// A satellite gets power-cycled halfway through. Its new messages (seq back
+// at 0) still have to get through.
 static void testPowerCycle() {
   SimConfig cfg;
   cfg.collisions = false;
@@ -816,10 +814,11 @@ static void testPowerCycle() {
   CHECK(sim.at(3).acked.count(after.seq) == 1);
 }
 
-// Random networks, random traffic, collisions, lost packets, foreign traffic.
-// Always: every message stops and nobody sends one too often. Without
-// collisions and loss: every station in reach gets every broadcast, and every
-// addressed message arrives and is confirmed.
+// The chaos round: random networks, random traffic, collisions, lost
+// packets, strangers on the channel. No matter what, every message stops and
+// nobody sends one too often. And when the air is clean (no collisions, no
+// loss), every station in reach gets every broadcast, and every addressed
+// message arrives and gets confirmed.
 static void testRandom() {
   int runs = 0;
   int cleanReachable = 0, cleanReached = 0, noisyReachable = 0, noisyReached = 0;
@@ -839,7 +838,7 @@ static void testRandom() {
         if (rng() % 100 < 35) sim.link(a, b);
 
     struct Sent {
-      int from, to;  // to = -1: ALL
+      int from, to;  // to = -1 means ALL
       MsgKey key;
     };
     std::vector<Sent> sent;
@@ -862,7 +861,7 @@ static void testRandom() {
       int hops = sim.at(s.from).node.config().hops;
       for (int i = 0; i < n; i++) {
         if (i == s.from || d[i] < 0 || d[i] > hops + 1) continue;
-        if (s.to >= 0 ? i != s.to : i == 0) continue;  // the ground only takes messages to it
+        if (s.to >= 0 ? i != s.to : i == 0) continue;  // the ground only wants messages to it
         bool got = sim.at(i).delivered.count(s.key) == 1;
         (clean ? cleanReachable : noisyReachable)++;
         (clean ? cleanReached : noisyReached) += got;

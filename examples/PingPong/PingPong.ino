@@ -1,10 +1,12 @@
-// Two boards, same sketch. Build one with ROLE_SENDER 1 and the other with 0
-// (edit the line below, or pass -DROLE_SENDER=0 from the command line).
-// The sender sends "PING n" every two seconds, the other board answers
-// "PONG n". Both print what they receive and the RSSI.
+// The classic radio "hello, can you hear me?". Two boards, one sketch: build
+// one with ROLE_SENDER 1 and the other with 0 (edit the line below, or pass
+// -DROLE_SENDER=0 on the command line). The sender shouts "PING n" every two
+// seconds and the other board shouts "PONG n" back. Both print whatever they
+// hear, with the RSSI.
 //
-// Messages are text ending in '\n'. The module does not keep packet
-// boundaries on the serial side, so we collect bytes until the newline.
+// Messages are just text ending in '\n'. The module doesn't keep packet
+// boundaries on the serial side, so we keep collecting bytes until we see
+// the newline.
 
 #include <E22.h>
 
@@ -17,17 +19,18 @@
 constexpr int8_t PIN_M0 = 32, PIN_M1 = 33, PIN_AUX = 34, PIN_RESET = 27;
 constexpr int8_t PIN_RX = 16, PIN_TX = 17;
 #elif defined(__AVR_ATmega328PB__)
-// Flight board (ISC), module on J3: PD2 <- TXD, PD3 -> RXD through a divider,
-// PB0 -> M0, PE3 -> M1. PD2/PD3 are not a hardware UART, so SoftwareSerial.
-// AUX is not wired to the MCU, so the driver uses fixed delays.
+// The flight board (ISC), module in J3: PD2 <- TXD, PD3 -> RXD through a
+// divider, PB0 -> M0, PE3 -> M1. PD2/PD3 aren't a hardware UART, hence
+// SoftwareSerial. AUX never reaches the MCU, so the driver runs on fixed delays.
 #include <SoftwareSerial.h>
 SoftwareSerial radioSerial(2, 3);  // RX, TX
 #define RADIO_SERIAL radioSerial
 constexpr int8_t PIN_M0 = 8, PIN_M1 = 26, PIN_AUX = -1, PIN_RESET = -1;  // 26 = PE3
 constexpr int8_t PIN_RX = -1, PIN_TX = -1;
 #else
-// Boards with one UART (Arduino Uno). Serial stays free for the debug prints
-// and the radio goes on SoftwareSerial: D10 <- TXD, D11 -> RXD.
+// Single-UART boards like the Uno. Serial is kept for debug prints, and the
+// radio gets SoftwareSerial: D10 <- TXD, D11 -> RXD. (Don't be tempted by
+// D0/D1: with the module on them, uploads stop working.)
 #include <SoftwareSerial.h>
 SoftwareSerial radioSerial(10, 11);  // RX, TX
 #define RADIO_SERIAL radioSerial
@@ -52,21 +55,22 @@ void setup() {
 
   if (!radio.begin(9600, PIN_RX, PIN_TX)) DEBUG.println(F("begin() failed"));
 
-  // Same channel and address on both ends, RSSI byte on.
+  // Both ends need the same channel and address, or they'll never meet.
+  // RSSI byte on, so we can see how loud the other side is.
   E22Config cfg;
   if (!radio.readConfig(cfg)) {
     DEBUG.println(F("readConfig() failed"));
     return;
   }
-  cfg.channel = 23;          // 433.125 MHz, away from the 436.4 MHz main radio
+  cfg.channel = 23;          // 433.125 MHz, politely away from the 436.4 MHz main radio
   cfg.address = 0x0000;
   cfg.netId = 0;
   cfg.airRate = E22AirRate::Rate2k4;
   cfg.rssiByte = true;
-  // Lowest power. Two modules a metre apart at 30 dBm overload each other's
-  // receiver, and 30 dBm draws more current than a USB-powered Uno can give.
+  // Whisper, don't shout. At 30 dBm, two modules a metre apart deafen each
+  // other, and the current draw is more than a USB-powered Uno can deliver.
   cfg.txPower = E22TxPower::Level3;
-  // Temporary (C2): the module's flash keeps its own settings.
+  // Temporary write (C2), so we don't mess with what's saved in the module's flash.
   if (!radio.writeConfig(cfg, false)) DEBUG.println(F("writeConfig() failed"));
 }
 
@@ -74,7 +78,7 @@ void handleLine(const char* text, int rssiDbm) {
   DEBUG.print(F("rx  \"")); DEBUG.print(text);
   DEBUG.print(F("\"  rssi "));
   if (rssiDbm == 0) {
-    DEBUG.println(F("n/a"));  // no valid reading, see E22::rssiByteToDbm
+    DEBUG.println(F("n/a"));  // no valid reading (see E22::rssiByteToDbm)
   } else {
     DEBUG.print(rssiDbm); DEBUG.println(F(" dBm"));
   }
@@ -99,7 +103,7 @@ void pumpReceive() {
       continue;
     }
     if (b == '\n') {
-      awaitingRssi = true;  // the RSSI byte comes after the packet
+      awaitingRssi = true;  // one more byte to come: the RSSI rides at the end
       continue;
     }
     if ((size_t)lineLen + 1 < sizeof line) line[lineLen++] = (char)b;

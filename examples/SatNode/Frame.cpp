@@ -155,12 +155,13 @@ bool Parser::feed(uint8_t b, uint32_t nowMs) {
 
 bool Parser::expire(uint32_t nowMs) {
   if (state_ == State::Sync0 || nowMs - lastMs_ < kGapMs) return false;
-  if (state_ == State::Rssi) {  // good frame, only the RSSI byte is missing
+  if (state_ == State::Rssi) {  // a perfectly good frame, just no RSSI byte
     reset();
     return true;
   }
-  // Nothing more is coming, so what we have is not one frame. After a false
-  // sync a real frame can still be inside it.
+  // The line went quiet, so whatever we collected isn't a whole frame. But
+  // don't bin it yet: if we locked onto a false sync, a real frame may be
+  // hiding further in.
   if (state_ == State::Body) dropped_++;
   while (state_ == State::Body) {
     resync();
@@ -174,8 +175,8 @@ bool Parser::expire(uint32_t nowMs) {
   return false;
 }
 
-// Looks at what has been collected. Returns true when a whole frame is in and
-// no RSSI byte is expected; with an RSSI byte, feed() returns true one byte later.
+// Takes a look at what we've got so far. Returns true once a whole frame is
+// in and no RSSI byte is expected. If one is, feed() says true a byte later.
 bool Parser::check() {
   while (state_ == State::Body) {
     if (n_ > 2 && ((buf_[2] >> 4) != kVersion || !validType(buf_[2] & 0x0F))) {
@@ -199,7 +200,7 @@ bool Parser::check() {
       reset();
       return true;
     }
-    if (n_ > need) {  // only after a resync: the RSSI byte is already here
+    if (n_ > need) {  // only happens after a resync: the RSSI byte is already in hand
       rssi_ = buf_[need];
       reset();
       return true;
@@ -210,15 +211,16 @@ bool Parser::check() {
   return false;
 }
 
-// The bytes collected so far are not a frame. A frame may still start inside
-// them (a false sync in noise or in someone else's data), so start again from
-// the next A5 5A instead of throwing everything away.
+// Whatever we collected turned out not to be a frame. Noise, or someone
+// else's data, can contain an A5 5A by pure bad luck, and the real frame may
+// start right after it. So instead of throwing it all away, slide forward to
+// the next A5 5A and try again from there.
 void Parser::resync() {
   for (uint8_t i = 1; i + 1 < n_; i++) {
     if (buf_[i] == kSync0 && buf_[i + 1] == kSync1) {
       memmove(buf_, buf_ + i, n_ - i);
       n_ -= i;
-      return;  // still State::Body
+      return;  // and we're still in State::Body
     }
   }
   if (n_ > 0 && buf_[n_ - 1] == kSync0) {

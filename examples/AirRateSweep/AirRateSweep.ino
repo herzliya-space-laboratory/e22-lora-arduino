@@ -1,14 +1,15 @@
 // The "change the SF every 10 seconds" experiment from the project document.
-// The module does not allow setting the SF directly, so we change the air
-// rate instead. The effect is the same.
+// Small catch: the module won't let us set the SF directly. What it does let
+// us change is the air rate, and each rate is a fixed SF/bandwidth pair
+// under the hood, so we sweep that instead.
 //
-// Both boards run this sketch and go through the six rates in the same
-// order, DWELL_MS each, counting from boot. Reset both boards at the same
-// time so they stay in sync. The sender sends a beacon once per second, the
-// receiver prints each beacon with its RSSI.
+// Both boards run this and walk through the six rates in the same order,
+// DWELL_MS each, counting from boot. There's no clever sync, so press reset
+// on both at the same time. The sender beacons once a second and the
+// receiver prints every beacon it catches, with RSSI.
 //
-// Rate changes use temporary writes (C2). This does not wear the module's
-// flash, and a power cycle returns the module to the saved configuration.
+// Rate changes are temporary writes (C2): no wear on the module's flash, and
+// a power cycle puts everything back the way it was.
 
 #include <E22.h>
 
@@ -24,17 +25,18 @@ constexpr uint32_t BEACON_MS = 1000;
 constexpr int8_t PIN_M0 = 32, PIN_M1 = 33, PIN_AUX = 34, PIN_RESET = 27;
 constexpr int8_t PIN_RX = 16, PIN_TX = 17;
 #elif defined(__AVR_ATmega328PB__)
-// Flight board (ISC), module on J3: PD2 <- TXD, PD3 -> RXD through a divider,
-// PB0 -> M0, PE3 -> M1. PD2/PD3 are not a hardware UART, so SoftwareSerial.
-// AUX is not wired to the MCU, so the driver uses fixed delays.
+// The flight board (ISC), module in J3: PD2 <- TXD, PD3 -> RXD through a
+// divider, PB0 -> M0, PE3 -> M1. PD2/PD3 aren't a hardware UART, hence
+// SoftwareSerial. AUX never reaches the MCU, so the driver runs on fixed delays.
 #include <SoftwareSerial.h>
 SoftwareSerial radioSerial(2, 3);  // RX, TX
 #define RADIO_SERIAL radioSerial
 constexpr int8_t PIN_M0 = 8, PIN_M1 = 26, PIN_AUX = -1, PIN_RESET = -1;  // 26 = PE3
 constexpr int8_t PIN_RX = -1, PIN_TX = -1;
 #else
-// Boards with one UART (Arduino Uno). Serial stays free for the debug prints
-// and the radio goes on SoftwareSerial: D10 <- TXD, D11 -> RXD.
+// Single-UART boards like the Uno. Serial is kept for debug prints, and the
+// radio gets SoftwareSerial: D10 <- TXD, D11 -> RXD. (Don't be tempted by
+// D0/D1: with the module on them, uploads stop working.)
 #include <SoftwareSerial.h>
 SoftwareSerial radioSerial(10, 11);  // RX, TX
 #define RADIO_SERIAL radioSerial
@@ -52,7 +54,7 @@ const E22AirRate RATES[] = {
 const char* const RATE_NAMES[] = {"2.4k", "4.8k", "9.6k", "19.2k", "38.4k", "62.5k"};
 constexpr uint8_t RATE_COUNT = sizeof RATES / sizeof RATES[0];
 
-uint8_t currentRate = RATE_COUNT;  // forces a rate change in the first loop()
+uint8_t currentRate = RATE_COUNT;  // deliberately invalid, so the first loop() sets a rate
 uint32_t t0 = 0;
 uint32_t lastBeacon = 0;
 uint32_t seq = 0;
@@ -92,7 +94,7 @@ void pumpReceive() {
       DEBUG.print(line); DEBUG.print(F("\" rssi "));
       int rssi = E22::rssiByteToDbm((uint8_t)b);
       if (rssi == 0) {
-        DEBUG.println(F("n/a"));  // no valid reading, see E22::rssiByteToDbm
+        DEBUG.println(F("n/a"));  // no valid reading (see E22::rssiByteToDbm)
       } else {
         DEBUG.print(rssi); DEBUG.println(F(" dBm"));
       }

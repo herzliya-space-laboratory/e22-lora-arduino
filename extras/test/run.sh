@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds and runs the host tests for examples/SatNode.
+# Builds the host tests for examples/SatNode and runs them, sanitizers on.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 src="$here/../../examples/SatNode"

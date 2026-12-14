@@ -1,12 +1,13 @@
-// Reads the module registers and the firmware version and prints them.
-// Run this first on a new board. If the values are correct, the wiring and
-// the baud rate are correct.
+// Asks the module for its registers and firmware version and prints them.
+// This is the first thing to run on a fresh board: if sensible values come
+// back, your wiring and baud rate are fine and you can move on to the fun
+// stuff. If not, it's almost always the wiring.
 //
-// The pins for each target are in the block below: the flight board
-// (ATmega328PB, module on J3, pins from the schematic), an Arduino Uno and an
-// ESP32 on the bench. On the ESP32: GPIO17 -> RXD, GPIO16 <- TXD,
-// GPIO32 -> M0, GPIO33 -> M1, GPIO34 <- AUX, GPIO27 -> RESET if the module
-// has one (the DIP module does not).
+// Pins for each target are in the block below: the flight board
+// (ATmega328PB, module in J3, pins straight from the schematic), plus an Uno
+// and an ESP32 for the bench. ESP32 wiring: GPIO17 -> RXD, GPIO16 <- TXD,
+// GPIO32 -> M0, GPIO33 -> M1, GPIO34 <- AUX, GPIO27 -> RESET if your module
+// has one (the DIP one doesn't).
 
 #include <E22.h>
 
@@ -15,17 +16,18 @@
 constexpr int8_t PIN_M0 = 32, PIN_M1 = 33, PIN_AUX = 34, PIN_RESET = 27;
 constexpr int8_t PIN_RX = 16, PIN_TX = 17;
 #elif defined(__AVR_ATmega328PB__)
-// Flight board (ISC), module on J3: PD2 <- TXD, PD3 -> RXD through a divider,
-// PB0 -> M0, PE3 -> M1. PD2/PD3 are not a hardware UART, so SoftwareSerial.
-// AUX is not wired to the MCU, so the driver uses fixed delays.
+// The flight board (ISC), module in J3: PD2 <- TXD, PD3 -> RXD through a
+// divider, PB0 -> M0, PE3 -> M1. PD2/PD3 aren't a hardware UART, hence
+// SoftwareSerial. AUX never reaches the MCU, so the driver runs on fixed delays.
 #include <SoftwareSerial.h>
 SoftwareSerial radioSerial(2, 3);  // RX, TX
 #define RADIO_SERIAL radioSerial
 constexpr int8_t PIN_M0 = 8, PIN_M1 = 26, PIN_AUX = -1, PIN_RESET = -1;  // 26 = PE3
 constexpr int8_t PIN_RX = -1, PIN_TX = -1;
 #else
-// Boards with one UART (Arduino Uno). Serial stays free for the debug prints
-// and the radio goes on SoftwareSerial: D10 <- TXD, D11 -> RXD.
+// Single-UART boards like the Uno. Serial is kept for debug prints, and the
+// radio gets SoftwareSerial: D10 <- TXD, D11 -> RXD. (Don't be tempted by
+// D0/D1: with the module on them, uploads stop working.)
 #include <SoftwareSerial.h>
 SoftwareSerial radioSerial(10, 11);  // RX, TX
 #define RADIO_SERIAL radioSerial

@@ -2,19 +2,18 @@
 
 namespace {
 
-constexpr uint8_t kCmdWrite      = 0xC0;  // write registers, saved in flash
-constexpr uint8_t kCmdRead       = 0xC1;  // read registers (replies start with this too)
-constexpr uint8_t kCmdWriteTemp  = 0xC2;  // write registers, lost after power cycle
-constexpr uint8_t kErrByte       = 0xFF;  // FF FF FF = the module rejected the command
+constexpr uint8_t kCmdWrite      = 0xC0;  // write registers and burn them into flash
+constexpr uint8_t kCmdRead       = 0xC1;  // read registers (every reply starts with this too)
+constexpr uint8_t kCmdWriteTemp  = 0xC2;  // write registers, forgotten at the next power cycle
+constexpr uint8_t kErrByte       = 0xFF;  // FF FF FF is the module's way of saying "no"
 
-constexpr uint32_t kModeSwitchMs = 12;    // manual: 9..11 ms per mode switch
-constexpr uint32_t kStartupMs = 30;       // manual: about 16 ms from power-on
-constexpr uint32_t kAtIdleGapMs = 50;     // some firmware versions send AT replies without \n
+constexpr uint32_t kModeSwitchMs = 12;    // manual says 9..11 ms per mode switch; a little slack
+constexpr uint32_t kStartupMs = 30;       // manual says ~16 ms from power-on; we're not in a hurry
+constexpr uint32_t kAtIdleGapMs = 50;     // some firmware forgets the \n on AT replies
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// E22Config
+// E22Config: packing and unpacking the nine register bytes.
 
 void E22Config::toBytes(uint8_t out[kBytes]) const {
   out[0] = (uint8_t)(address >> 8);
@@ -44,7 +43,7 @@ E22Config E22Config::fromBytes(const uint8_t in[kBytes]) {
   c.netId = in[2];
   c.uartBaud = (E22UartBaud)((in[3] >> 5) & 0x07);
   uint8_t par = (in[3] >> 3) & 0x03;
-  c.parity = (par == 3) ? E22Parity::N8 : (E22Parity)par;  // 0b11 == 8N1
+  c.parity = (par == 3) ? E22Parity::N8 : (E22Parity)par;  // 0b11 is 8N1 too, oddly enough
   c.airRate = (E22AirRate)(in[3] & 0x07);
   c.packetSize = (E22PacketSize)((in[4] >> 6) & 0x03);
   c.ambientRssi = in[4] & 0x20;
@@ -57,7 +56,7 @@ E22Config E22Config::fromBytes(const uint8_t in[kBytes]) {
   c.lbt = in[6] & 0x10;
   c.worTransmitter = in[6] & 0x08;
   c.worCycle = in[6] & 0x07;
-  c.cryptKey = 0;  // write-only register, always reads as 0
+  c.cryptKey = 0;  // write-only; the module will never tell you the key
   return c;
 }
 
@@ -75,8 +74,7 @@ uint32_t E22Config::uartBaudValue() const {
   return table[(uint8_t)uartBaud & 0x07];
 }
 
-// ---------------------------------------------------------------------------
-// E22
+// E22 itself.
 
 bool E22::begin(uint32_t uartBaud, int8_t rxPin, int8_t txPin) {
   uartBaud_ = uartBaud;
@@ -129,7 +127,8 @@ bool E22::waitIdle(uint32_t timeoutMs) {
 }
 
 bool E22::setMode(E22Mode mode) {
-  // The module ignores M0/M1 while AUX is low (manual 5.2.5).
+  // While AUX is low the module flat out ignores M0/M1 (manual 5.2.5), so
+  // there's no point wiggling them until it's done.
   if (!waitIdle()) return false;
   if (mode == mode_) return true;
 
@@ -137,12 +136,13 @@ bool E22::setMode(E22Mode mode) {
   driveModePins(mode);
   mode_ = mode;
 
-  // Wait a little for AUX to go low, then wait for it to go high again.
+  // Give AUX a moment to drop, then wait for it to come back up.
   delay(2);
   bool ok = waitIdle();
   delay(kModeSwitchMs);
 
-  // Configuration mode forces 9600 8N1 on the UART (manual 6.1 / 7.1.12).
+  // Configuration mode always talks 9600 8N1, whatever baud you set
+  // (manual 6.1 / 7.1.12), so follow it there and back.
   bool wasConfig = previous == E22Mode::Configuration;
   bool isConfig = mode == E22Mode::Configuration;
   if (isConfig && uartBaud_ != kConfigBaud) openSerial(kConfigBaud);
@@ -155,16 +155,17 @@ bool E22::setMode(E22Mode mode) {
 bool E22::hardReset() {
   if (pinReset_ < 0) return false;
   digitalWrite(pinReset_, LOW);
-  delay(2);  // manual: hold low > 100 us
+  delay(2);  // manual wants > 100 us; 2 ms is plenty
   digitalWrite(pinReset_, HIGH);
   delay(kStartupMs);
-  // The module samples M0/M1 at boot, so mode_ stays valid.
+  // The module reads M0/M1 as it boots, so it wakes up in whatever mode_ we
+  // already had. Nothing to restore.
   if (mode_ == E22Mode::Configuration && uartBaud_ != kConfigBaud) openSerial(kConfigBaud);
   flushInput();
   return waitIdle();
 }
 
-// --- low-level serial helpers ------------------------------------------------
+// Serial plumbing.
 
 void E22::flushInput() {
   while (uart_.available() > 0) uart_.read();
@@ -185,7 +186,7 @@ bool E22::readBytes(uint8_t* buf, size_t len, uint32_t timeoutMs) {
   return true;
 }
 
-// --- register protocol (mode 2) ----------------------------------------------
+// The register protocol. Everything below here runs in configuration mode.
 
 bool E22::enterConfig(E22Mode& previous) {
   previous = mode_;
@@ -217,8 +218,8 @@ bool E22::writeRegisters(uint8_t cmd, uint8_t addr, uint8_t len, const uint8_t* 
   uart_.write(data, len);
   uart_.flush();
 
-  // The reply is C1 addr len followed by the same values. Only the header
-  // is checked here. writeConfig reads the registers back afterwards.
+  // The module echoes C1 addr len plus the values. We only check the header
+  // and swallow the rest; the real proof is writeConfig's read-back.
   uint8_t reply[3];
   if (!readBytes(reply, 3, kDefaultTimeoutMs)) return false;
   if (reply[0] == kErrByte && reply[1] == kErrByte && reply[2] == kErrByte) return false;
@@ -252,14 +253,14 @@ bool E22::writeConfig(const E22Config& cfg, bool persist) {
   if (ok) {
     uint8_t got[E22Config::kBytes];
     ok = readRegisters(0x00, E22Config::kBytes, got);
-    // Bytes 7 and 8 are the key, which always reads back as 0.
+    // Skip bytes 7 and 8: that's the key, and it always reads back as 0.
     if (ok) ok = memcmp(want, got, 7) == 0;
   }
 
   if (ok) {
     cfg_ = cfg;
     cfgKnown_ = true;
-    uartBaud_ = cfg.uartBaudValue();  // leaveConfig reopens the port at this rate
+    uartBaud_ = cfg.uartBaudValue();  // so leaveConfig reopens the port at the new rate
   }
   leaveConfig(prev);
   return ok;
@@ -307,7 +308,7 @@ bool E22::setAmbientRssi(bool enable, bool persist) {
   return updateConfig(persist, [](E22Config& c, uint32_t v) { c.ambientRssi = v != 0; }, enable);
 }
 
-// --- AT commands (mode 2) ----------------------------------------------------
+// AT commands. Also configuration mode only.
 
 bool E22::atCommand(const char* cmd, char* reply, size_t replyLen, uint32_t timeoutMs) {
   if (replyLen == 0) return false;
@@ -315,8 +316,8 @@ bool E22::atCommand(const char* cmd, char* reply, size_t replyLen, uint32_t time
   if (!enterConfig(prev)) return false;
 
   flushInput();
-  // No CR/LF. Firmware 7453-0-20 and older does not accept it, and newer
-  // firmware works with or without it.
+  // No CR/LF on purpose. Firmware 7453-0-20 and older chokes on it, and the
+  // newer ones don't care either way.
   uart_.print(cmd);
   uart_.flush();
 
@@ -341,7 +342,8 @@ bool E22::atCommand(const char* cmd, char* reply, size_t replyLen, uint32_t time
   reply[n] = '\0';
 
   leaveConfig(prev);
-  // Firmware 7453-0-21 answers an unknown command with FF FF FF.
+  // Firmware 7453-0-21 answers a command it doesn't know with FF FF FF
+  // instead of an honest "ERR". We used to call that a success. Not anymore.
   bool rejected = n >= 3 && (uint8_t)reply[0] == kErrByte &&
                   (uint8_t)reply[1] == kErrByte && (uint8_t)reply[2] == kErrByte;
   return gotAny && !rejected && strstr(reply, "ERR") == nullptr;
@@ -351,7 +353,7 @@ bool E22::readFirmwareVersion(char* buf, size_t len) {
   return atCommand("AT+FWCODE=?", buf, len);
 }
 
-// --- data path (mode 0) ------------------------------------------------------
+// The data path. Transmission mode, where the actual radio work happens.
 
 size_t E22::send(const uint8_t* data, size_t len) {
   if (mode_ != E22Mode::Transmission) return 0;
@@ -371,7 +373,7 @@ size_t E22::send(const uint8_t* data, size_t len) {
 size_t E22::sendTo(uint16_t address, uint8_t channel, const uint8_t* data, size_t len) {
   if (mode_ != E22Mode::Transmission) return 0;
   size_t chunk = cfgKnown_ ? cfg_.packetSizeBytes() : 240;
-  if (len + 3 > chunk) return 0;  // header + data must fit in one packet
+  if (len + 3 > chunk) return 0;  // header + data have to fit in one packet, no splitting here
   if (!waitIdle()) return 0;
   const uint8_t head[3] = {(uint8_t)(address >> 8), (uint8_t)(address & 0xFF), channel};
   uart_.write(head, sizeof head);

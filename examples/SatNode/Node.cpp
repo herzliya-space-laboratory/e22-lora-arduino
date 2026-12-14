@@ -20,7 +20,8 @@ uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 uint32_t get32(const uint8_t* p) { return get16(p) | ((uint32_t)get16(p + 2) << 16); }
 
-// Time comparison that survives millis() wrapping around.
+// "Is it time yet?", written so it still works when millis() wraps around
+// after 49 days. Satellites stay up a lot longer than that.
 bool reached(uint32_t nowMs, uint32_t dueMs) { return (int32_t)(nowMs - dueMs) >= 0; }
 
 }  // namespace
@@ -44,8 +45,8 @@ void Node::begin(const char call[kCallLen], uint16_t boot, uint32_t seed, uint32
   boot_ = boot;
   rng_ = seed ? seed : 1;
   startMs_ = nowMs;
-  // First beacon a few seconds after power-up, at a random moment so that
-  // stations switched on together do not beacon together.
+  // First beacon a few seconds after power-up, at a random moment, so a row
+  // of stations switched on together doesn't beacon in chorus forever.
   nextBeaconMs_ = nowMs + 1000 + random(3000);
 }
 
@@ -61,8 +62,8 @@ Rx Node::onReceive(const Frame& f, int8_t rssiDbm, uint32_t nowMs) {
   lastRssi_ = rssiDbm;
   if (callEquals(f.origin, call_)) return Rx::Own;
 
-  // A beacon that nobody relays reaches us once, so it does not need a
-  // place in the seen list.
+  // A beacon that nobody relays can only reach us once, so it doesn't get
+  // to take up room in the seen list.
   if (f.type != FrameType::Beacon || f.hops > 0) {
     uint32_t id = messageId(f.origin, f.boot, f.seq);
     if (seen(id)) {
@@ -93,8 +94,8 @@ Rx Node::onReceive(const Frame& f, int8_t rssiDbm, uint32_t nowMs) {
     case FrameType::Ack:
     default:
       if (f.len < 4) return Rx::Invalid;
-      // The message got there: stop repeating it, here and at every station
-      // the ACK passes.
+      // The message made it. No need to keep repeating it, here or at any
+      // station the ACK passes on its way home.
       cancel(f.dest, get16(f.payload), get16(f.payload + 2));
       if (toUs) {
         ackedSeq_ = get16(f.payload + 2);
@@ -144,7 +145,7 @@ bool Node::poll(uint32_t nowMs, Frame& out) {
     put32(p, ++beaconNumber_);
     put32(p + 4, (nowMs - startMs_) / 1000);
     put16(p + 8, boot_);
-    put16(p + 10, (uint16_t)(txCount_ + 1));  // this beacon included
+    put16(p + 10, (uint16_t)(txCount_ + 1));  // counting this very beacon
     put16(p + 12, rxCount_);
     put16(p + 14, relayed_);
     p[16] = stored();
@@ -174,7 +175,8 @@ void Node::forgetSeen() {
   seenNext_ = 0;
 }
 
-// FNV-1a. 0 marks an empty entry in seen_, so it is never returned.
+// FNV-1a, cheap and good enough. 0 means "empty" in seen_, so we never hand
+// it out as a real id.
 uint32_t Node::messageId(const char origin[kCallLen], uint16_t boot, uint16_t seq) {
   uint32_t h = 2166136261UL;
   for (size_t i = 0; i < kCallLen; i++) h = (h ^ (uint8_t)origin[i]) * 16777619UL;
@@ -194,8 +196,8 @@ void Node::remember(uint32_t id) {
   seenNext_ = (uint8_t)((seenNext_ + 1) % kSeenSize);
 }
 
-// Puts a frame in the store for 1 + repeats transmissions. When the store is
-// full, the copy that has been transmitted most often makes room.
+// Parks a frame in the store for 1 + repeats transmissions. If the store is
+// full, the copy that's already had the most airtime gets bumped.
 void Node::queue(const Frame& f, uint32_t dueMs) {
   Slot* slot = &store_[0];
   for (Slot& s : store_) {
@@ -215,9 +217,9 @@ void Node::cancel(const char origin[kCallLen], uint16_t boot, uint16_t seq) {
   }
 }
 
-// We heard a message first along a longer path, and now a copy with more
-// hops left. Our next transmissions of it carry the larger number, so the
-// message still gets as far as the shortest path allows.
+// We first heard this message the long way round, and now a copy shows up
+// with more hops left. Our remaining transmissions use the bigger number, so
+// the message still travels as far as the shortest path would let it.
 void Node::upgrade(const Frame& f) {
   if (f.hops == 0) return;
   for (Slot& s : store_) {
@@ -238,7 +240,7 @@ void Node::makeFrame(Frame& f, FrameType type, const char dest[kCallLen], uint8_
   f.len = 0;
 }
 
-// xorshift32
+// xorshift32. Not crypto, just enough chaos to keep stations out of step.
 uint32_t Node::random(uint32_t range) {
   rng_ ^= rng_ << 13;
   rng_ ^= rng_ >> 17;
